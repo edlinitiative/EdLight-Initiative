@@ -1,5 +1,11 @@
 import { NextRequest, NextResponse } from 'next/server'
-import { resolveOrderId, appForOrderId, RETURN_URLS } from '@/lib/moncash-dispatch'
+import {
+  resolveOrderId,
+  appForOrderId,
+  codeCancelUrl,
+  ORIGIN_COOKIE,
+  RETURN_URLS,
+} from '@/lib/moncash-dispatch'
 
 export const runtime = 'nodejs'
 export const dynamic = 'force-dynamic'
@@ -26,6 +32,24 @@ export async function GET(request: NextRequest) {
     orderId = await resolveOrderId(transactionId)
   }
 
+  // The origin cookie is single-use: whatever happens below, drop it so a stale
+  // value can never misroute a later (e.g. Tikèm) return.
+  const clearOrigin = (res: NextResponse) => {
+    res.cookies.set(ORIGIN_COOKIE, '', { domain: '.edlight.org', path: '/', maxAge: 0 })
+    return res
+  }
+
+  // Cancelled on the MonCash page: no transactionId, nothing to resolve. If this
+  // browser started the payment from code, send it back to the page it came
+  // from; otherwise keep the default (Tikèm).
+  if (!transactionId && !orderId) {
+    const cancelUrl = codeCancelUrl(request.cookies.get(ORIGIN_COOKIE)?.value)
+    if (cancelUrl) {
+      console.info('[moncash-dispatch] cancel', { target: 'code' })
+      return clearOrigin(NextResponse.redirect(cancelUrl, 307))
+    }
+  }
+
   const target = appForOrderId(orderId)
   const dest = new URL(RETURN_URLS[target])
   // Preserve every original query param (transactionId, etc.).
@@ -42,5 +66,5 @@ export async function GET(request: NextRequest) {
     target,
   })
 
-  return NextResponse.redirect(dest.toString(), 307)
+  return clearOrigin(NextResponse.redirect(dest.toString(), 307))
 }

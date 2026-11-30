@@ -110,3 +110,32 @@ export const ALERT_URLS: Record<TargetApp, string> = {
     'https://www.tikem.co/api/moncash-button/alert',
   code: process.env.CODE_MONCASH_ALERT_URL || '',
 }
+
+// ---------------------------------------------------------------------------
+// Cancel handling
+// ---------------------------------------------------------------------------
+// When a buyer cancels on the MonCash page the return carries no transactionId,
+// so there is nothing to resolve and the orderId shape cannot be inspected.
+// code.edlight.org therefore leaves a short-lived cookie on `.edlight.org` when
+// it starts a payment (value `code:<return path>`). Tikèm lives on tikem.co and
+// never sets it, so the cookie's presence means "this browser last started a
+// payment from code". Without it we keep the historical default (Tikèm).
+
+export const ORIGIN_COOKIE = 'edl_moncash_origin'
+
+/** Same-site path only: no scheme, no `//`, no dots/backslashes/query. */
+const SAFE_PATH = /^\/[A-Za-z0-9/_-]*$/
+
+/**
+ * Where to send a buyer who cancelled a code.edlight.org payment, or null when
+ * the cookie is absent/invalid (then the caller falls back to the default).
+ */
+export function codeCancelUrl(cookieValue: string | undefined): string | null {
+  if (!cookieValue || !cookieValue.startsWith('code:')) return null
+  const path = cookieValue.slice('code:'.length)
+  if (!SAFE_PATH.test(path) || path.startsWith('//')) return null
+  const origin = new URL(RETURN_URLS.code).origin
+  const dest = new URL(path, origin)
+  dest.searchParams.set('moncash', 'cancelled')
+  return dest.toString()
+}
