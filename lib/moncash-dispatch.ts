@@ -126,14 +126,20 @@ export const ORIGIN_COOKIE = 'edl_moncash_origin'
 /** Same-site path only: no scheme, no `//`, no dots/backslashes/query. */
 const SAFE_PATH = /^\/[A-Za-z0-9/_-]*$/
 
+/** The validated return path stored in the origin cookie, or null. */
+export function codeReturnPath(cookieValue: string | undefined): string | null {
+  if (!cookieValue || !cookieValue.startsWith('code:')) return null
+  const path = cookieValue.slice('code:'.length)
+  return SAFE_PATH.test(path) && !path.startsWith('//') ? path : null
+}
+
 /**
  * Where to send a buyer who cancelled a code.edlight.org payment, or null when
  * the cookie is absent/invalid (then the caller falls back to the default).
  */
 export function codeCancelUrl(cookieValue: string | undefined): string | null {
-  if (!cookieValue || !cookieValue.startsWith('code:')) return null
-  const path = cookieValue.slice('code:'.length)
-  if (!SAFE_PATH.test(path) || path.startsWith('//')) return null
+  const path = codeReturnPath(cookieValue)
+  if (!path) return null
   const origin = new URL(RETURN_URLS.code).origin
   const dest = new URL(path, origin)
   dest.searchParams.set('moncash', 'cancelled')

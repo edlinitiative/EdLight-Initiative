@@ -3,6 +3,7 @@ import {
   resolveOrderId,
   appForOrderId,
   codeCancelUrl,
+  codeReturnPath,
   ORIGIN_COOKIE,
   RETURN_URLS,
 } from '@/lib/moncash-dispatch'
@@ -51,6 +52,9 @@ export async function GET(request: NextRequest) {
   }
 
   const target = appForOrderId(orderId)
+  // Tell code where this buyer started, so even a failed return can land back on
+  // the right page instead of a generic list. Validated again on the code side.
+  const origin = target === 'code' ? codeReturnPath(request.cookies.get(ORIGIN_COOKIE)?.value) : null
   const dest = new URL(RETURN_URLS[target])
   // Preserve every original query param (transactionId, etc.).
   url.searchParams.forEach((value, key) => dest.searchParams.set(key, value))
@@ -59,6 +63,7 @@ export async function GET(request: NextRequest) {
   // transactionId, and Tikem's return handler falls through four correlation
   // fallbacks before giving up with `missing_order`.
   if (orderId) dest.searchParams.set('orderId', orderId)
+  if (origin) dest.searchParams.set('returnTo', origin)
 
   console.info('[moncash-dispatch] return', {
     hasTransactionId: Boolean(transactionId),
