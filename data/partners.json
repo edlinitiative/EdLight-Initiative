@@ -22,5 +22,11 @@
     "name": "DataCamp Donates",
     "logo": "/partners/datacamp-donates-logo.png",
     "website": "https://www.datacamp.com/donates"
+  },
+  {
+    "id": 5,
+    "name": "ElevenLabs",
+    "logo": "/partners/elevenlabs-logo.svg",
+    "website": "https://elevenlabs.io/impact-program"
   }
 ]

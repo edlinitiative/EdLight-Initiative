@@ -1,7 +1,7 @@
 import React from 'react'
 import Image from 'next/image'
 
-type Partner = { name: string; logo?: string }
+type Partner = { name: string; logo?: string; website?: string }
 
 /**
  * The homepage's own hero. The shared <Hero> runs every photo through a
@@ -67,13 +67,19 @@ export default function HomeHero({
               {partners.map((p) =>
                 p.logo ? (
                   <li key={p.name} className="relative h-6 w-28 sm:h-7 sm:w-32">
-                    <Image
-                      src={p.logo}
-                      alt={p.name}
-                      fill
-                      sizes="128px"
-                      className="object-contain object-left opacity-80 brightness-0 invert"
-                    />
+                    {p.website ? (
+                      <a
+                        href={p.website}
+                        target="_blank"
+                        rel="noopener"
+                        aria-label={p.name}
+                        className="absolute inset-0"
+                      >
+                        <PartnerLogo logo={p.logo} name={p.name} />
+                      </a>
+                    ) : (
+                      <PartnerLogo logo={p.logo} name={p.name} />
+                    )}
                   </li>
                 ) : (
                   <li key={p.name} className="text-sm font-medium text-white/80">
@@ -86,5 +92,20 @@ export default function HomeHero({
         </div>
       </div>
     </section>
+  )
+}
+
+// White on the photo whatever the source colours. SVGs skip the optimiser,
+// which refuses them without dangerouslyAllowSVG.
+function PartnerLogo({ logo, name }: { logo: string; name: string }) {
+  return (
+    <Image
+      src={logo}
+      alt={name}
+      fill
+      sizes="128px"
+      unoptimized={logo.endsWith('.svg')}
+      className="object-contain object-left opacity-80 brightness-0 invert"
+    />
   )
 }
