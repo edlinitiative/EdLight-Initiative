@@ -92,6 +92,18 @@ export function appForOrderId(orderId: string | null): TargetApp {
 }
 
 /**
+ * The app a return belongs to. When the orderId could not be resolved (the
+ * MonCash lookup failed or timed out), the orderId shape tells us nothing, so a
+ * valid code origin cookie decides: this browser last started a payment on
+ * code.edlight.org, and Tikèm never sets that cookie. Without the cookie the
+ * historical default (Tikèm) is kept. A resolved orderId always wins.
+ */
+export function targetFor(orderId: string | null, originCookie: string | undefined): TargetApp {
+  if (!orderId && codeReturnPath(originCookie)) return 'code'
+  return appForOrderId(orderId)
+}
+
+/**
  * Tikem sets its `moncash_button_order_id` correlation cookie on `.tikem.co`,
  * so the buyer MUST land back on that domain — a different registrable domain
  * (the retired eventhaiti.vercel.app preview) drops the cookie and kills the
