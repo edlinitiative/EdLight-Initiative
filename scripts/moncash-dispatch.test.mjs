@@ -37,3 +37,12 @@ test('Caona returns land on its wallet page and keep the marker param', () => {
 test('Caona gets no alert forward by default', () => {
   assert.equal(ALERT_URLS.caona, '')
 })
+
+test('an unresolved return with a code origin cookie goes to code', async () => {
+  const { targetFor } = await import('../lib/moncash-dispatch.ts')
+  assert.equal(targetFor(null, 'code:/submit/sql-intermediate'), 'code')
+  assert.equal(targetFor(null, undefined), 'tikem')
+  assert.equal(targetFor(null, 'code://evil.example'), 'tikem')
+  assert.equal(targetFor('412070002671', 'code:/pathways'), 'tikem')
+  assert.equal(targetFor('caona-1', 'code:/pathways'), 'caona')
+})

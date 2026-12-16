@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server'
 import {
   resolveOrderId,
-  appForOrderId,
+  targetFor,
   codeCancelUrl,
   codeReturnPath,
   ORIGIN_COOKIE,
@@ -51,7 +51,8 @@ export async function GET(request: NextRequest) {
     }
   }
 
-  const target = appForOrderId(orderId)
+  // An unresolved orderId with a code origin cookie goes back to code (see targetFor).
+  const target = targetFor(orderId, request.cookies.get(ORIGIN_COOKIE)?.value)
   // Tell code where this buyer started, so even a failed return can land back on
   // the right page instead of a generic list. Validated again on the code side.
   const origin = target === 'code' ? codeReturnPath(request.cookies.get(ORIGIN_COOKIE)?.value) : null
