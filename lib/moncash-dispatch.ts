@@ -1,7 +1,7 @@
 // MonCash shared Return/Alert URL dispatcher.
 //
-// Tikèm (tikem.co) and code.edlight.org share ONE MonCash merchant account
-// (PANTHEON SERVICES), and Digicel
+// Tikèm (tikem.co), code.edlight.org and Caona (caona.online) share ONE MonCash
+// merchant account (PANTHEON SERVICES), and Digicel
 // only allows a single Return/Alert URL for it (configured on edlight.org).
 // This module lets edlight.org route each payment back to the app that created
 // it.
@@ -10,6 +10,7 @@
 // orderId ("reference") via the shared account's RetrieveTransactionPayment
 // API, then route by the orderId shape:
 //   - Tikèm      → purely-numeric orderIds        (e.g. "412070002671")
+//   - Caona      → orderIds prefixed "caona-"     (checked first: they are dashed too)
 //   - code       → dashed orderIds                (e.g. "abcd1234-efgh5678-1699999999999", "sub-…", "nat-…")
 //
 // Requires MONCASH_CLIENT_ID / MONCASH_SECRET_KEY / MONCASH_MODE on this
@@ -75,14 +76,17 @@ export async function resolveOrderId(transactionId: string): Promise<string | nu
   }
 }
 
-export type TargetApp = 'tikem' | 'code'
+export type TargetApp = 'tikem' | 'code' | 'caona'
 
 /**
- * Route by orderId shape. Dashed/prefixed orderIds belong to code.edlight.org;
- * everything else (numeric — or unknown) goes to Tikèm, which is the only app
- * with live MonCash payments today and has the most resilient return handler.
+ * Route by orderId shape. Caona claims its own explicit "caona-" prefix and is
+ * matched first, because its ids are dashed too. Other dashed/prefixed orderIds
+ * belong to code.edlight.org; everything else (numeric — or unknown) goes to
+ * Tikèm, which has the most resilient return handler. Caona only ever receives
+ * ids that carry its prefix: nothing unrecognised is sent to a third party.
  */
 export function appForOrderId(orderId: string | null): TargetApp {
+  if (orderId && /^caona-/i.test(orderId)) return 'caona'
   if (orderId && !/^\d+$/.test(orderId)) return 'code'
   return 'tikem'
 }
@@ -100,15 +104,20 @@ export const RETURN_URLS: Record<TargetApp, string> = {
   code:
     process.env.CODE_MONCASH_RETURN_URL ||
     'https://code.edlight.org/api/checkout/moncash/return',
+  caona:
+    process.env.CAONA_MONCASH_RETURN_URL ||
+    'https://www.caona.online/portefeuille?moncash=retour',
 }
 
 // Server-to-server alert forwarding. code has no separate MonCash webhook
-// (its return handler is authoritative), so only Tikèm receives a forward.
+// (its return handler is authoritative) and Caona has none, so only Tikèm
+// receives a forward unless an env var sets one.
 export const ALERT_URLS: Record<TargetApp, string> = {
   tikem:
     process.env.TIKEM_MONCASH_ALERT_URL ||
     'https://www.tikem.co/api/moncash-button/alert',
   code: process.env.CODE_MONCASH_ALERT_URL || '',
+  caona: process.env.CAONA_MONCASH_ALERT_URL || '',
 }
 
 // ---------------------------------------------------------------------------
