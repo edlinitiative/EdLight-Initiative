@@ -84,6 +84,7 @@ export async function POST(request: NextRequest) {
       // and the log line is the only trace it left.
       fetch(forwardUrl, {
         method: 'POST',
+        cache: 'no-store',
         headers: { 'content-type': forwarded.contentType },
         body: forwarded.body,
       })
