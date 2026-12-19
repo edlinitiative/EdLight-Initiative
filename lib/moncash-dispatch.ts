@@ -54,12 +54,29 @@ async function getToken(): Promise<string> {
 /** Why a lookup failed, for the logs. Never carries credentials or payer data. */
 type LookupFailure = { stage: 'oauth' | 'lookup' | 'parse' | 'network'; status?: number; detail?: string }
 
-/** A short, payer-free excerpt of a MonCash error body for the logs. */
-function excerpt(text: string): string {
-  return text
-    .replace(/"(payer|phone|msisdn|mobile|account)[^"]*"\s*:\s*"[^"]*"/gi, '"$1":"<redacted>"')
-    .replace(/\s+/g, ' ')
-    .slice(0, 200)
+/**
+ * Describe a MonCash reply for the logs using allowlisted fields only. MonCash
+ * bodies can carry the payer's phone number, so no raw text is ever logged.
+ */
+function describeBody(text: string): string {
+  let j: unknown
+  try {
+    j = JSON.parse(text || '{}')
+  } catch {
+    return `unparseable body (${text.length} chars)`
+  }
+  if (!j || typeof j !== 'object') return `non-object body (${typeof j})`
+  const o = j as Record<string, unknown>
+  const short = (v: unknown) => (typeof v === 'string' || typeof v === 'number' ? String(v).replace(/\d{6,}/g, '<n>').slice(0, 80) : undefined)
+  const parts = [
+    `keys=${Object.keys(o).slice(0, 10).join(',')}`,
+    short(o.status) !== undefined ? `status=${short(o.status)}` : '',
+    short(o.error) !== undefined ? `error=${short(o.error)}` : '',
+    short(o.message) !== undefined ? `message=${short(o.message)}` : '',
+    `hasPayment=${Boolean(o.payment)}`,
+    `hasReference=${Boolean((o.payment as Record<string, unknown> | undefined)?.reference ?? o.reference)}`,
+  ]
+  return parts.filter(Boolean).join(' ')
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -70,7 +87,7 @@ async function lookupOnce(transactionId: string): Promise<{ orderId: string | nu
     token = await getToken()
   } catch (e) {
     cachedToken = null
-    return { orderId: null, failure: { stage: 'oauth', detail: excerpt(String((e as Error)?.message || e)) }, retryable: false }
+    return { orderId: null, failure: { stage: 'oauth', detail: String((e as Error)?.message || e).slice(0, 80) }, retryable: false }
   }
   let r: Response
   try {
@@ -84,7 +101,7 @@ async function lookupOnce(transactionId: string): Promise<{ orderId: string | nu
       body: JSON.stringify({ transactionId }),
     })
   } catch (e) {
-    return { orderId: null, failure: { stage: 'network', detail: excerpt(String((e as Error)?.message || e)) }, retryable: true }
+    return { orderId: null, failure: { stage: 'network', detail: String((e as Error)?.name || 'Error') }, retryable: true }
   }
   const text = await r.text().catch(() => '')
   if (!r.ok) {
@@ -92,7 +109,7 @@ async function lookupOnce(transactionId: string): Promise<{ orderId: string | nu
     if (r.status === 401) cachedToken = null
     return {
       orderId: null,
-      failure: { stage: 'lookup', status: r.status, detail: excerpt(text) },
+      failure: { stage: 'lookup', status: r.status, detail: describeBody(text) },
       // MonCash can briefly 404 a payment it has only just completed.
       retryable: r.status === 401 || r.status === 404 || r.status >= 500,
     }
@@ -101,11 +118,11 @@ async function lookupOnce(transactionId: string): Promise<{ orderId: string | nu
   try {
     j = JSON.parse(text || '{}')
   } catch {
-    return { orderId: null, failure: { stage: 'parse', status: r.status, detail: excerpt(text) }, retryable: false }
+    return { orderId: null, failure: { stage: 'parse', status: r.status, detail: `unparseable body (${text.length} chars)` }, retryable: false }
   }
   const ref = j?.payment?.reference ?? j?.reference
   if (ref) return { orderId: String(ref), retryable: false }
-  return { orderId: null, failure: { stage: 'parse', status: r.status, detail: `no reference; ${excerpt(text)}` }, retryable: false }
+  return { orderId: null, failure: { stage: 'parse', status: r.status, detail: `no reference; ${describeBody(text)}` }, retryable: false }
 }
 
 /**
