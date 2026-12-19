@@ -72,7 +72,7 @@ async function getToken(): Promise<string> {
       'Content-Type': 'application/x-www-form-urlencoded',
     }
     if (v.auth === 'basic') headers.Authorization = `Basic ${creds}`
-    const r = await fetch(`${host()}/Api/oauth/token`, { method: 'POST', headers, body: body.toString() })
+    const r = await fetch(`${host()}/Api/oauth/token`, { method: 'POST', headers, body: body.toString(), cache: 'no-store' })
     if (!r.ok) {
       outcomes.push(`${v.auth}/${v.scope}:${r.status}`)
       continue
@@ -124,6 +124,10 @@ function describeBody(text: string): string {
   return parts.filter(Boolean).join(' ')
 }
 
+// Every MonCash call is `cache: 'no-store'`. Next 14 put the POST to
+// /Api/oauth/token in Vercel's Data Cache, which survives redeploys: from about
+// Nov 12 to Dec 19 2026 every lookup was handed the same cached token (exp
+// Nov 12) and 401'd, so every non-Tikem return was misrouted to Tikem.
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
 
 async function lookupOnce(transactionId: string): Promise<{ orderId: string | null; failure?: LookupFailure; retryable: boolean }> {
@@ -138,6 +142,7 @@ async function lookupOnce(transactionId: string): Promise<{ orderId: string | nu
   try {
     r = await fetch(`${host()}/Api/v1/RetrieveTransactionPayment`, {
       method: 'POST',
+      cache: 'no-store',
       headers: {
         Accept: 'application/json',
         'Content-Type': 'application/json',
@@ -341,6 +346,7 @@ export async function checkMonCashHealth(fetchImpl: typeof fetch = fetch, now: (
     try {
       const r = await fetchImpl(`${base}/Api/oauth/token`, {
         method: 'POST',
+        cache: 'no-store',
         headers: { Accept: 'application/json', 'Content-Type': 'application/x-www-form-urlencoded', Authorization: `Basic ${creds}` },
         body: new URLSearchParams({ scope, grant_type: 'client_credentials' }).toString(),
       })
@@ -352,6 +358,7 @@ export async function checkMonCashHealth(fetchImpl: typeof fetch = fetch, now: (
         check.tokenExpired = exp !== null ? exp <= now() : null
         const g = await fetchImpl(`${base}/Api/v1/RetrieveOrderPayment`, {
           method: 'POST',
+          cache: 'no-store',
           headers: { Accept: 'application/json', 'Content-Type': 'application/json', Authorization: `Bearer ${j.access_token}` },
           body: JSON.stringify({ orderId: `healthcheck-${now()}` }),
         })

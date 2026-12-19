@@ -175,3 +175,18 @@ test('health check is healthy when the gateway accepts both tokens', async () =>
   const h = await checkMonCashHealth(f, () => NOW)
   assert.equal(h.healthy, true)
 })
+
+test('every MonCash fetch bypasses the Next.js data cache', async () => {
+  const seen = []
+  const real = globalThis.fetch
+  process.env.MONCASH_CLIENT_ID = 'id'; process.env.MONCASH_SECRET_KEY = 'secret'; process.env.MONCASH_MODE = 'production'
+  const NOW = Date.now()
+  const f = async (url, init) => { seen.push(init?.cache); return url.includes('oauth') ? json(200, { access_token: jwt(Math.floor(NOW / 1000) + 59) }) : json(404, {}) }
+  globalThis.fetch = f
+  try {
+    await checkMonCashHealth(f)
+    await resolveOrderId('nocache-1')
+  } finally { globalThis.fetch = real }
+  assert.ok(seen.length >= 3)
+  assert.ok(seen.every((c) => c === 'no-store'), JSON.stringify(seen))
+})
