@@ -28,38 +28,100 @@ function host(): string {
 
 let cachedToken: { token: string; exp: number } | null = null
 
+/** The JWT `exp` of a MonCash access token in ms, or null if it is not a readable JWT. */
+export function tokenExpiryMs(token: string): number | null {
+  try {
+    const payload = token.split('.')[1]
+    if (!payload) return null
+    const json = JSON.parse(Buffer.from(payload.replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8'))
+    return typeof json?.exp === 'number' ? json.exp * 1000 : null
+  } catch {
+    return null
+  }
+}
+
+// Digicel environments differ on Basic-vs-body credentials and scope
+// separators (Tikem tries the same matrix). On Dec 18 2026 the first variant
+// returned a token that had expired on Nov 12, so every lookup 401'd and every
+// return fell through to Tikem; a token whose exp is already past is skipped.
+const TOKEN_VARIANTS: Array<{ auth: 'basic' | 'body'; scope: string }> = [
+  { auth: 'basic', scope: 'read,write' },
+  { auth: 'basic', scope: 'read write' },
+  { auth: 'body', scope: 'read,write' },
+  { auth: 'body', scope: 'read write' },
+]
+let preferredVariant = 0
+
 async function getToken(): Promise<string> {
   if (cachedToken && cachedToken.exp > Date.now()) return cachedToken.token
   const id = (process.env.MONCASH_CLIENT_ID || '').trim()
   const secret = (process.env.MONCASH_SECRET_KEY || '').trim()
   if (!id || !secret) throw new Error('MonCash credentials not configured')
   const creds = Buffer.from(`${id}:${secret}`).toString('base64')
-  const r = await fetch(`${host()}/Api/oauth/token`, {
-    method: 'POST',
-    headers: {
+  const order = [preferredVariant, ...TOKEN_VARIANTS.map((_, i) => i).filter((i) => i !== preferredVariant)]
+  const outcomes: string[] = []
+  for (const i of order) {
+    const v = TOKEN_VARIANTS[i]
+    const body = new URLSearchParams({ scope: v.scope, grant_type: 'client_credentials' })
+    if (v.auth === 'body') {
+      body.set('client_id', id)
+      body.set('client_secret', secret)
+    }
+    const headers: Record<string, string> = {
       Accept: 'application/json',
       'Content-Type': 'application/x-www-form-urlencoded',
-      Authorization: `Basic ${creds}`,
-    },
-    body: new URLSearchParams({ scope: 'read,write', grant_type: 'client_credentials' }).toString(),
-  })
-  if (!r.ok) throw new Error(`MonCash oauth failed (${r.status})`)
-  const j = (await r.json().catch(() => ({}))) as { access_token?: string }
-  if (!j?.access_token) throw new Error('MonCash oauth: no access_token')
-  // Tokens are short-lived (~59s); cache briefly to avoid re-auth on the two calls per return.
-  cachedToken = { token: j.access_token, exp: Date.now() + 45_000 }
-  return j.access_token
+    }
+    if (v.auth === 'basic') headers.Authorization = `Basic ${creds}`
+    const r = await fetch(`${host()}/Api/oauth/token`, { method: 'POST', headers, body: body.toString() })
+    if (!r.ok) {
+      outcomes.push(`${v.auth}/${v.scope}:${r.status}`)
+      continue
+    }
+    const j = (await r.json().catch(() => ({}))) as { access_token?: string }
+    if (!j?.access_token) {
+      outcomes.push(`${v.auth}/${v.scope}:no_token`)
+      continue
+    }
+    const exp = tokenExpiryMs(j.access_token)
+    if (exp !== null && exp <= Date.now() + 5_000) {
+      outcomes.push(`${v.auth}/${v.scope}:expired_token`)
+      continue
+    }
+    preferredVariant = i
+    // Tokens are short-lived (~59s); cache briefly, and never past the JWT exp.
+    const until = Date.now() + 45_000
+    cachedToken = { token: j.access_token, exp: exp !== null ? Math.min(until, exp - 5_000) : until }
+    return j.access_token
+  }
+  throw new Error(`MonCash oauth failed (${outcomes.join(' ')})`)
 }
 
 /** Why a lookup failed, for the logs. Never carries credentials or payer data. */
 type LookupFailure = { stage: 'oauth' | 'lookup' | 'parse' | 'network'; status?: number; detail?: string }
 
-/** A short, payer-free excerpt of a MonCash error body for the logs. */
-function excerpt(text: string): string {
-  return text
-    .replace(/"(payer|phone|msisdn|mobile|account)[^"]*"\s*:\s*"[^"]*"/gi, '"$1":"<redacted>"')
-    .replace(/\s+/g, ' ')
-    .slice(0, 200)
+/**
+ * Describe a MonCash reply for the logs using allowlisted fields only. MonCash
+ * bodies can carry the payer's phone number, so no raw text is ever logged.
+ */
+function describeBody(text: string): string {
+  let j: unknown
+  try {
+    j = JSON.parse(text || '{}')
+  } catch {
+    return `unparseable body (${text.length} chars)`
+  }
+  if (!j || typeof j !== 'object') return `non-object body (${typeof j})`
+  const o = j as Record<string, unknown>
+  const short = (v: unknown) => (typeof v === 'string' || typeof v === 'number' ? String(v).replace(/\d{6,}/g, '<n>').slice(0, 80) : undefined)
+  const parts = [
+    `keys=${Object.keys(o).slice(0, 10).join(',')}`,
+    short(o.status) !== undefined ? `status=${short(o.status)}` : '',
+    short(o.error) !== undefined ? `error=${short(o.error)}` : '',
+    short(o.message) !== undefined ? `message=${short(o.message)}` : '',
+    `hasPayment=${Boolean(o.payment)}`,
+    `hasReference=${Boolean((o.payment as Record<string, unknown> | undefined)?.reference ?? o.reference)}`,
+  ]
+  return parts.filter(Boolean).join(' ')
 }
 
 const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
@@ -70,7 +132,7 @@ async function lookupOnce(transactionId: string): Promise<{ orderId: string | nu
     token = await getToken()
   } catch (e) {
     cachedToken = null
-    return { orderId: null, failure: { stage: 'oauth', detail: excerpt(String((e as Error)?.message || e)) }, retryable: false }
+    return { orderId: null, failure: { stage: 'oauth', detail: String((e as Error)?.message || e).slice(0, 80) }, retryable: false }
   }
   let r: Response
   try {
@@ -84,7 +146,7 @@ async function lookupOnce(transactionId: string): Promise<{ orderId: string | nu
       body: JSON.stringify({ transactionId }),
     })
   } catch (e) {
-    return { orderId: null, failure: { stage: 'network', detail: excerpt(String((e as Error)?.message || e)) }, retryable: true }
+    return { orderId: null, failure: { stage: 'network', detail: String((e as Error)?.name || 'Error') }, retryable: true }
   }
   const text = await r.text().catch(() => '')
   if (!r.ok) {
@@ -92,7 +154,7 @@ async function lookupOnce(transactionId: string): Promise<{ orderId: string | nu
     if (r.status === 401) cachedToken = null
     return {
       orderId: null,
-      failure: { stage: 'lookup', status: r.status, detail: excerpt(text) },
+      failure: { stage: 'lookup', status: r.status, detail: describeBody(text) },
       // MonCash can briefly 404 a payment it has only just completed.
       retryable: r.status === 401 || r.status === 404 || r.status >= 500,
     }
@@ -101,11 +163,11 @@ async function lookupOnce(transactionId: string): Promise<{ orderId: string | nu
   try {
     j = JSON.parse(text || '{}')
   } catch {
-    return { orderId: null, failure: { stage: 'parse', status: r.status, detail: excerpt(text) }, retryable: false }
+    return { orderId: null, failure: { stage: 'parse', status: r.status, detail: `unparseable body (${text.length} chars)` }, retryable: false }
   }
   const ref = j?.payment?.reference ?? j?.reference
   if (ref) return { orderId: String(ref), retryable: false }
-  return { orderId: null, failure: { stage: 'parse', status: r.status, detail: `no reference; ${excerpt(text)}` }, retryable: false }
+  return { orderId: null, failure: { stage: 'parse', status: r.status, detail: `no reference; ${describeBody(text)}` }, retryable: false }
 }
 
 /**
