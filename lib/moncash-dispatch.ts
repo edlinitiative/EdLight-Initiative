@@ -28,27 +28,72 @@ function host(): string {
 
 let cachedToken: { token: string; exp: number } | null = null
 
+/** The JWT `exp` of a MonCash access token in ms, or null if it is not a readable JWT. */
+export function tokenExpiryMs(token: string): number | null {
+  try {
+    const payload = token.split('.')[1]
+    if (!payload) return null
+    const json = JSON.parse(Buffer.from(payload.replace(/-/g, '+').replace(/_/g, '/'), 'base64').toString('utf8'))
+    return typeof json?.exp === 'number' ? json.exp * 1000 : null
+  } catch {
+    return null
+  }
+}
+
+// Digicel environments differ on Basic-vs-body credentials and scope
+// separators (Tikem tries the same matrix). On Dec 18 2026 the first variant
+// returned a token that had expired on Nov 12, so every lookup 401'd and every
+// return fell through to Tikem; a token whose exp is already past is skipped.
+const TOKEN_VARIANTS: Array<{ auth: 'basic' | 'body'; scope: string }> = [
+  { auth: 'basic', scope: 'read,write' },
+  { auth: 'basic', scope: 'read write' },
+  { auth: 'body', scope: 'read,write' },
+  { auth: 'body', scope: 'read write' },
+]
+let preferredVariant = 0
+
 async function getToken(): Promise<string> {
   if (cachedToken && cachedToken.exp > Date.now()) return cachedToken.token
   const id = (process.env.MONCASH_CLIENT_ID || '').trim()
   const secret = (process.env.MONCASH_SECRET_KEY || '').trim()
   if (!id || !secret) throw new Error('MonCash credentials not configured')
   const creds = Buffer.from(`${id}:${secret}`).toString('base64')
-  const r = await fetch(`${host()}/Api/oauth/token`, {
-    method: 'POST',
-    headers: {
+  const order = [preferredVariant, ...TOKEN_VARIANTS.map((_, i) => i).filter((i) => i !== preferredVariant)]
+  const outcomes: string[] = []
+  for (const i of order) {
+    const v = TOKEN_VARIANTS[i]
+    const body = new URLSearchParams({ scope: v.scope, grant_type: 'client_credentials' })
+    if (v.auth === 'body') {
+      body.set('client_id', id)
+      body.set('client_secret', secret)
+    }
+    const headers: Record<string, string> = {
       Accept: 'application/json',
       'Content-Type': 'application/x-www-form-urlencoded',
-      Authorization: `Basic ${creds}`,
-    },
-    body: new URLSearchParams({ scope: 'read,write', grant_type: 'client_credentials' }).toString(),
-  })
-  if (!r.ok) throw new Error(`MonCash oauth failed (${r.status})`)
-  const j = (await r.json().catch(() => ({}))) as { access_token?: string }
-  if (!j?.access_token) throw new Error('MonCash oauth: no access_token')
-  // Tokens are short-lived (~59s); cache briefly to avoid re-auth on the two calls per return.
-  cachedToken = { token: j.access_token, exp: Date.now() + 45_000 }
-  return j.access_token
+    }
+    if (v.auth === 'basic') headers.Authorization = `Basic ${creds}`
+    const r = await fetch(`${host()}/Api/oauth/token`, { method: 'POST', headers, body: body.toString() })
+    if (!r.ok) {
+      outcomes.push(`${v.auth}/${v.scope}:${r.status}`)
+      continue
+    }
+    const j = (await r.json().catch(() => ({}))) as { access_token?: string }
+    if (!j?.access_token) {
+      outcomes.push(`${v.auth}/${v.scope}:no_token`)
+      continue
+    }
+    const exp = tokenExpiryMs(j.access_token)
+    if (exp !== null && exp <= Date.now() + 5_000) {
+      outcomes.push(`${v.auth}/${v.scope}:expired_token`)
+      continue
+    }
+    preferredVariant = i
+    // Tokens are short-lived (~59s); cache briefly, and never past the JWT exp.
+    const until = Date.now() + 45_000
+    cachedToken = { token: j.access_token, exp: exp !== null ? Math.min(until, exp - 5_000) : until }
+    return j.access_token
+  }
+  throw new Error(`MonCash oauth failed (${outcomes.join(' ')})`)
 }
 
 /** Why a lookup failed, for the logs. Never carries credentials or payer data. */

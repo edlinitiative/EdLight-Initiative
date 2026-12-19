@@ -121,3 +121,28 @@ test(
     }
   )
 )
+
+const jwt = (expSec) => `h.${Buffer.from(JSON.stringify({ exp: expSec })).toString('base64url')}.s`
+
+test(
+  'getToken skips an already-expired token and uses the next variant',
+  withMockedMonCash(
+    (url, init) => {
+      if (url.includes('oauth')) {
+        const b = String(init.body)
+        // Only the body-credentials variant mints a live token.
+        const live = b.includes('client_id=')
+        return json(200, { access_token: live ? jwt(Math.floor(Date.now() / 1000) + 60) : jwt(1794443897) })
+      }
+      const part = String(init.headers.Authorization).split('.')[1]
+      const exp = part ? JSON.parse(Buffer.from(part, 'base64url').toString()).exp : 0
+      return exp * 1000 > Date.now()
+        ? json(200, { payment: { reference: 'caona-789' } })
+        : json(401, { error: 'invalid_token', error_description: 'Access token expired' })
+    },
+    async ({ warnings }) => {
+      assert.equal(await resolveOrderId('3698392310'), 'caona-789')
+      assert.equal(warnings.length, 0)
+    }
+  )
+)
