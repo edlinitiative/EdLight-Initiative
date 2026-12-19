@@ -51,11 +51,30 @@ async function getToken(): Promise<string> {
   return j.access_token
 }
 
-/** Resolve the orderId (reference) for a MonCash gateway transactionId. Returns null on any failure. */
-export async function resolveOrderId(transactionId: string): Promise<string | null> {
+/** Why a lookup failed, for the logs. Never carries credentials or payer data. */
+type LookupFailure = { stage: 'oauth' | 'lookup' | 'parse' | 'network'; status?: number; detail?: string }
+
+/** A short, payer-free excerpt of a MonCash error body for the logs. */
+function excerpt(text: string): string {
+  return text
+    .replace(/"(payer|phone|msisdn|mobile|account)[^"]*"\s*:\s*"[^"]*"/gi, '"$1":"<redacted>"')
+    .replace(/\s+/g, ' ')
+    .slice(0, 200)
+}
+
+const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms))
+
+async function lookupOnce(transactionId: string): Promise<{ orderId: string | null; failure?: LookupFailure; retryable: boolean }> {
+  let token: string
   try {
-    const token = await getToken()
-    const r = await fetch(`${host()}/Api/v1/RetrieveTransactionPayment`, {
+    token = await getToken()
+  } catch (e) {
+    cachedToken = null
+    return { orderId: null, failure: { stage: 'oauth', detail: excerpt(String((e as Error)?.message || e)) }, retryable: false }
+  }
+  let r: Response
+  try {
+    r = await fetch(`${host()}/Api/v1/RetrieveTransactionPayment`, {
       method: 'POST',
       headers: {
         Accept: 'application/json',
@@ -64,16 +83,56 @@ export async function resolveOrderId(transactionId: string): Promise<string | nu
       },
       body: JSON.stringify({ transactionId }),
     })
-    if (!r.ok) return null
-    const j = (await r.json().catch(() => ({}))) as {
-      payment?: { reference?: unknown }
-      reference?: unknown
-    }
-    const ref = j?.payment?.reference ?? j?.reference
-    return ref ? String(ref) : null
-  } catch {
-    return null
+  } catch (e) {
+    return { orderId: null, failure: { stage: 'network', detail: excerpt(String((e as Error)?.message || e)) }, retryable: true }
   }
+  const text = await r.text().catch(() => '')
+  if (!r.ok) {
+    // A rejected token is dropped so the retry re-authenticates.
+    if (r.status === 401) cachedToken = null
+    return {
+      orderId: null,
+      failure: { stage: 'lookup', status: r.status, detail: excerpt(text) },
+      // MonCash can briefly 404 a payment it has only just completed.
+      retryable: r.status === 401 || r.status === 404 || r.status >= 500,
+    }
+  }
+  let j: { payment?: { reference?: unknown }; reference?: unknown } = {}
+  try {
+    j = JSON.parse(text || '{}')
+  } catch {
+    return { orderId: null, failure: { stage: 'parse', status: r.status, detail: excerpt(text) }, retryable: false }
+  }
+  const ref = j?.payment?.reference ?? j?.reference
+  if (ref) return { orderId: String(ref), retryable: false }
+  return { orderId: null, failure: { stage: 'parse', status: r.status, detail: `no reference; ${excerpt(text)}` }, retryable: false }
+}
+
+/**
+ * Resolve the orderId (reference) for a MonCash gateway transactionId. Returns
+ * null on any failure, after one retry for transient errors, and logs why, so a
+ * misrouted return can be diagnosed from the Vercel logs.
+ */
+export async function resolveOrderId(transactionId: string): Promise<string | null> {
+  const first = await lookupOnce(transactionId)
+  if (first.orderId) return first.orderId
+  let last = first
+  if (first.retryable) {
+    await sleep(1500)
+    last = await lookupOnce(transactionId)
+    if (last.orderId) {
+      console.info('[moncash-dispatch] lookup recovered on retry', { firstFailure: first.failure })
+      return last.orderId
+    }
+  }
+  console.warn('[moncash-dispatch] lookup failed', {
+    mode: (process.env.MONCASH_MODE || 'sandbox').trim().toLowerCase(),
+    hasCredentials: Boolean((process.env.MONCASH_CLIENT_ID || '').trim() && (process.env.MONCASH_SECRET_KEY || '').trim()),
+    attempts: first.retryable ? 2 : 1,
+    failure: last.failure,
+    firstFailure: first.retryable ? first.failure : undefined,
+  })
+  return null
 }
 
 export type TargetApp = 'tikem' | 'code' | 'caona'
