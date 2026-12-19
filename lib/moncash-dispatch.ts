@@ -287,3 +287,84 @@ export function codeCancelUrl(cookieValue: string | undefined): string | null {
   dest.searchParams.set('moncash', 'cancelled')
   return dest.toString()
 }
+
+// ---------------------------------------------------------------------------
+// Daily MonCash health check (cron: /api/cron/moncash-health).
+//
+// From about Nov 12 to Dec 18 2026 Digicel answered the standard token request
+// (Basic auth, scope "read,write" — what moncash-sdk on code.edlight.org sends)
+// with a token that had already expired. Payments and the edlight.org return
+// dispatcher failed silently for five weeks; Caona's owner noticed first. This
+// check mints a token the way each app does, reads its JWT exp, and proves the
+// gateway accepts it, so the next occurrence is caught the same morning.
+
+
+export interface ScopeCheck {
+  scope: string
+  oauthStatus: number | null
+  tokenExpiresAt: string | null
+  tokenExpired: boolean | null
+  /** Status of RetrieveOrderPayment for an order that cannot exist: 404 = token accepted, 401 = rejected. */
+  gatewayStatus: number | null
+  ok: boolean
+}
+
+export interface MonCashHealth {
+  checkedAt: string
+  mode: string
+  configured: boolean
+  scopes: ScopeCheck[]
+  /** Every scope works: nothing to do. */
+  healthy: boolean
+  /** At least one scope works, so edlight.org still routes, but code's SDK ("read,write") may not. */
+  degraded: boolean
+}
+
+export async function checkMonCashHealth(fetchImpl: typeof fetch = fetch, now: () => number = Date.now): Promise<MonCashHealth> {
+  const mode = (process.env.MONCASH_MODE || 'sandbox').trim().toLowerCase()
+  const base = mode === 'production' ? PROD : SANDBOX
+  const id = (process.env.MONCASH_CLIENT_ID || '').trim()
+  const secret = (process.env.MONCASH_SECRET_KEY || '').trim()
+  const result: MonCashHealth = {
+    checkedAt: new Date(now()).toISOString(),
+    mode,
+    configured: Boolean(id && secret),
+    scopes: [],
+    healthy: false,
+    degraded: false,
+  }
+  if (!result.configured) return result
+
+  const creds = Buffer.from(`${id}:${secret}`).toString('base64')
+  for (const scope of ['read,write', 'read write']) {
+    const check: ScopeCheck = { scope, oauthStatus: null, tokenExpiresAt: null, tokenExpired: null, gatewayStatus: null, ok: false }
+    try {
+      const r = await fetchImpl(`${base}/Api/oauth/token`, {
+        method: 'POST',
+        headers: { Accept: 'application/json', 'Content-Type': 'application/x-www-form-urlencoded', Authorization: `Basic ${creds}` },
+        body: new URLSearchParams({ scope, grant_type: 'client_credentials' }).toString(),
+      })
+      check.oauthStatus = r.status
+      const j = (await r.json().catch(() => ({}))) as { access_token?: string }
+      if (r.ok && j.access_token) {
+        const exp = tokenExpiryMs(j.access_token)
+        check.tokenExpiresAt = exp !== null ? new Date(exp).toISOString() : null
+        check.tokenExpired = exp !== null ? exp <= now() : null
+        const g = await fetchImpl(`${base}/Api/v1/RetrieveOrderPayment`, {
+          method: 'POST',
+          headers: { Accept: 'application/json', 'Content-Type': 'application/json', Authorization: `Bearer ${j.access_token}` },
+          body: JSON.stringify({ orderId: `healthcheck-${now()}` }),
+        })
+        check.gatewayStatus = g.status
+        await g.text().catch(() => '')
+        check.ok = check.tokenExpired !== true && g.status !== 401 && g.status !== 403
+      }
+    } catch {
+      // leave ok=false; statuses show how far it got
+    }
+    result.scopes.push(check)
+  }
+  result.healthy = result.scopes.every((s) => s.ok)
+  result.degraded = !result.healthy && result.scopes.some((s) => s.ok)
+  return result
+}
