@@ -2,7 +2,7 @@
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 
-import { appForOrderId, RETURN_URLS, ALERT_URLS } from '../lib/moncash-dispatch.ts'
+import { appForOrderId, RETURN_URLS, ALERT_URLS, resolveOrderId } from '../lib/moncash-dispatch.ts'
 
 test('numeric and unknown orderIds stay with Tikèm', () => {
   assert.equal(appForOrderId('412070002671'), 'tikem')
@@ -46,3 +46,78 @@ test('an unresolved return with a code origin cookie goes to code', async () => 
   assert.equal(targetFor('412070002671', 'code:/pathways'), 'tikem')
   assert.equal(targetFor('caona-1', 'code:/pathways'), 'caona')
 })
+
+// --- resolveOrderId: retry + failure logging -------------------------------
+
+function withMockedMonCash(handler, fn) {
+  return async () => {
+    const realFetch = globalThis.fetch
+    const realWarn = console.warn
+    const realInfo = console.info
+    const warnings = []
+    process.env.MONCASH_CLIENT_ID = 'id'
+    process.env.MONCASH_SECRET_KEY = 'secret'
+    process.env.MONCASH_MODE = 'production'
+    const calls = []
+    globalThis.fetch = async (url, init) => {
+      calls.push(String(url))
+      return handler(String(url), init, calls)
+    }
+    console.warn = (...args) => warnings.push(args)
+    console.info = () => {}
+    try {
+      await fn({ calls, warnings })
+    } finally {
+      globalThis.fetch = realFetch
+      console.warn = realWarn
+      console.info = realInfo
+    }
+  }
+}
+
+const json = (status, body) => new Response(JSON.stringify(body), { status, headers: { 'content-type': 'application/json' } })
+
+test(
+  'resolveOrderId returns the reference',
+  withMockedMonCash(
+    (url) => (url.includes('oauth') ? json(200, { access_token: 't1' }) : json(200, { payment: { reference: 'caona-123' } })),
+    async ({ warnings }) => {
+      assert.equal(await resolveOrderId('3698392307'), 'caona-123')
+      assert.equal(warnings.length, 0)
+    }
+  )
+)
+
+test(
+  'resolveOrderId retries a 404 once and recovers',
+  withMockedMonCash(
+    (url, _init, calls) => {
+      if (url.includes('oauth')) return json(200, { access_token: 't2' })
+      const lookups = calls.filter((c) => c.includes('RetrieveTransactionPayment')).length
+      return lookups === 1 ? json(404, { message: 'not found' }) : json(200, { payment: { reference: 'caona-456' } })
+    },
+    async ({ warnings }) => {
+      assert.equal(await resolveOrderId('3698392308'), 'caona-456')
+      assert.equal(warnings.length, 0)
+    }
+  )
+)
+
+test(
+  'resolveOrderId logs why a lookup failed, without payer data',
+  withMockedMonCash(
+    (url) =>
+      url.includes('oauth')
+        ? json(200, { access_token: 't3' })
+        : json(400, { message: 'bad transaction', payer: '50912345678' }),
+    async ({ warnings }) => {
+      assert.equal(await resolveOrderId('3698392309'), null)
+      assert.equal(warnings.length, 1)
+      const [, info] = warnings[0]
+      assert.equal(info.failure.stage, 'lookup')
+      assert.equal(info.failure.status, 400)
+      assert.ok(!JSON.stringify(info).includes('50912345678'))
+      assert.equal(info.hasCredentials, true)
+    }
+  )
+)
