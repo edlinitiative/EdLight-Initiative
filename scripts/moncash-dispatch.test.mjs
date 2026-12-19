@@ -146,3 +146,32 @@ test(
     }
   )
 )
+
+// --- daily health check -----------------------------------------------------
+import { checkMonCashHealth } from '../lib/moncash-dispatch.ts'
+
+test('health check flags an already-expired token', async () => {
+  process.env.MONCASH_CLIENT_ID = 'id'
+  process.env.MONCASH_SECRET_KEY = 'secret'
+  process.env.MONCASH_MODE = 'production'
+  const NOW = Date.UTC(2026, 11, 18, 18)
+  const f = async (url, init) => {
+    if (url.includes('oauth')) {
+      const stale = String(init.body).includes('read%2Cwrite')
+      return json(200, { access_token: jwt(stale ? 1794443897 : NOW / 1000 + 59) })
+    }
+    return json(404, { message: 'not found' })
+  }
+  const h = await checkMonCashHealth(f, () => NOW)
+  assert.equal(h.healthy, false)
+  assert.equal(h.degraded, true)
+  assert.equal(h.scopes[0].tokenExpired, true)
+  assert.equal(h.scopes[1].ok, true)
+})
+
+test('health check is healthy when the gateway accepts both tokens', async () => {
+  const NOW = Date.UTC(2026, 11, 18, 18)
+  const f = async (url) => (url.includes('oauth') ? json(200, { access_token: jwt(NOW / 1000 + 59) }) : json(404, {}))
+  const h = await checkMonCashHealth(f, () => NOW)
+  assert.equal(h.healthy, true)
+})
