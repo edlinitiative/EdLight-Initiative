@@ -31,6 +31,13 @@ export async function GET(request: NextRequest) {
             s.tokenExpired ? ' (ALREADY EXPIRED)' : ''
           }, gateway ${s.gatewayStatus ?? 'not reached'} → ${s.ok ? 'OK' : 'FAIL'}`
       )
+      if (health.relay) {
+        lines.push(
+          `- relay (MONCASH_API_BASE_URL): health ${health.relay.status ?? 'no answer'}, Digicel answered ${
+            health.relay.upstreamStatus ?? 'nothing'
+          } → ${health.relay.ok ? 'OK' : 'FAIL (relay down, or the VM IP is not whitelisted by Digicel; to bypass, unset MONCASH_API_BASE_URL)'}`
+        )
+      }
       const verdict = !health.configured
         ? 'MonCash credentials are missing on edlight.org.'
         : health.degraded
