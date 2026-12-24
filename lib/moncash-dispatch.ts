@@ -51,7 +51,7 @@ export function viaRelay(url: string, init: RequestInit = {}): [string, RequestI
   const path = url.slice((env === 'live' ? PROD : SANDBOX).length)
   const headers = new Headers(init.headers)
   headers.set(RELAY_SECRET_HEADER, relay.secret)
-  return [`${relay.base}/${env}${path}`, { ...init, headers }]
+  return [`${relay.base}/${env}${path}`, { ...init, headers, redirect: 'manual' }]
 }
 
 /** fetch() for Digicel's MonCash API: relayed when configured, direct otherwise. */
@@ -377,6 +377,7 @@ async function checkRelay(fetchImpl: typeof fetch, mode: string): Promise<RelayC
     const env = mode === 'production' ? 'live' : 'sandbox'
     const r = await fetchImpl(`${relay.base}/health?upstream=1&env=${env}`, {
       cache: 'no-store',
+      redirect: 'manual',
       headers: { Accept: 'application/json', [RELAY_SECRET_HEADER]: relay.secret },
     })
     check.status = r.status
