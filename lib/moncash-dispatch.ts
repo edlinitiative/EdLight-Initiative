@@ -26,6 +26,40 @@ function host(): string {
   return (process.env.MONCASH_MODE || 'sandbox').trim().toLowerCase() === 'production' ? PROD : SANDBOX
 }
 
+// --- Relay (Digicel IP whitelisting) ----------------------------------------
+// Digicel only accepts MonCash API calls from whitelisted IPs, and Vercel has no
+// fixed outbound IP. When MONCASH_API_BASE_URL (e.g. https://voice.edlight.org/moncash)
+// and MONCASH_RELAY_SECRET are both set, server-side MonCash calls go through
+// the relay on the Oracle VM instead of straight to Digicel. Unset = direct, as
+// before. The customer's payment page is never relayed.
+export const RELAY_SECRET_HEADER = 'x-moncash-relay-secret'
+
+export function relayConfig(): { base: string; secret: string } | null {
+  const base = (process.env.MONCASH_API_BASE_URL || '').trim().replace(/\/+$/, '')
+  const secret = (process.env.MONCASH_RELAY_SECRET || '').trim()
+  if (!base || secret.length < 24) return null
+  if (!/^https:\/\//.test(base) && !/^http:\/\/(localhost|127\.0\.0\.1)(:\d+)?(\/|$)/.test(base)) return null
+  return { base, secret }
+}
+
+/** Rewrite a Digicel MonCash API URL to go through the relay when it is configured. */
+export function viaRelay(url: string, init: RequestInit = {}): [string, RequestInit] {
+  const relay = relayConfig()
+  if (!relay) return [url, init]
+  const env = url.startsWith(PROD + '/') ? 'live' : url.startsWith(SANDBOX + '/') ? 'sandbox' : null
+  if (!env) return [url, init]
+  const path = url.slice((env === 'live' ? PROD : SANDBOX).length)
+  const headers = new Headers(init.headers)
+  headers.set(RELAY_SECRET_HEADER, relay.secret)
+  return [`${relay.base}/${env}${path}`, { ...init, headers }]
+}
+
+/** fetch() for Digicel's MonCash API: relayed when configured, direct otherwise. */
+export function moncashFetch(url: string, init: RequestInit = {}, fetchImpl: typeof fetch = fetch): Promise<Response> {
+  const [target, finalInit] = viaRelay(url, init)
+  return fetchImpl(target, finalInit)
+}
+
 let cachedToken: { token: string; exp: number } | null = null
 
 /** The JWT `exp` of a MonCash access token in ms, or null if it is not a readable JWT. */
@@ -72,7 +106,7 @@ async function getToken(): Promise<string> {
       'Content-Type': 'application/x-www-form-urlencoded',
     }
     if (v.auth === 'basic') headers.Authorization = `Basic ${creds}`
-    const r = await fetch(`${host()}/Api/oauth/token`, { method: 'POST', headers, body: body.toString(), cache: 'no-store' })
+    const r = await moncashFetch(`${host()}/Api/oauth/token`, { method: 'POST', headers, body: body.toString(), cache: 'no-store' })
     if (!r.ok) {
       outcomes.push(`${v.auth}/${v.scope}:${r.status}`)
       continue
@@ -140,7 +174,7 @@ async function lookupOnce(transactionId: string): Promise<{ orderId: string | nu
   }
   let r: Response
   try {
-    r = await fetch(`${host()}/Api/v1/RetrieveTransactionPayment`, {
+    r = await moncashFetch(`${host()}/Api/v1/RetrieveTransactionPayment`, {
       method: 'POST',
       cache: 'no-store',
       headers: {
@@ -323,6 +357,36 @@ export interface MonCashHealth {
   healthy: boolean
   /** At least one scope works, so edlight.org still routes, but code's SDK ("read,write") may not. */
   degraded: boolean
+  /** The MonCash relay on the Oracle VM, when MONCASH_API_BASE_URL is set. null = calls go direct. */
+  relay: RelayCheck | null
+}
+
+export interface RelayCheck {
+  /** HTTP status of the relay's own /health. */
+  status: number | null
+  /** What Digicel answered the relay's unauthenticated probe (401 = reachable; 403 or none = IP likely not whitelisted). */
+  upstreamStatus: number | null
+  ok: boolean
+}
+
+async function checkRelay(fetchImpl: typeof fetch, mode: string): Promise<RelayCheck | null> {
+  const relay = relayConfig()
+  if (!relay) return null
+  const check: RelayCheck = { status: null, upstreamStatus: null, ok: false }
+  try {
+    const env = mode === 'production' ? 'live' : 'sandbox'
+    const r = await fetchImpl(`${relay.base}/health?upstream=1&env=${env}`, {
+      cache: 'no-store',
+      headers: { Accept: 'application/json', [RELAY_SECRET_HEADER]: relay.secret },
+    })
+    check.status = r.status
+    const j = (await r.json().catch(() => ({}))) as { upstream?: { status?: number } }
+    check.upstreamStatus = typeof j.upstream?.status === 'number' ? j.upstream.status : null
+    check.ok = r.ok && check.upstreamStatus !== null && check.upstreamStatus !== 403 && check.upstreamStatus < 500
+  } catch {
+    // leave ok=false
+  }
+  return check
 }
 
 export async function checkMonCashHealth(fetchImpl: typeof fetch = fetch, now: () => number = Date.now): Promise<MonCashHealth> {
@@ -337,31 +401,33 @@ export async function checkMonCashHealth(fetchImpl: typeof fetch = fetch, now: (
     scopes: [],
     healthy: false,
     degraded: false,
+    relay: null,
   }
+  result.relay = await checkRelay(fetchImpl, mode)
   if (!result.configured) return result
 
   const creds = Buffer.from(`${id}:${secret}`).toString('base64')
   for (const scope of ['read,write', 'read write']) {
     const check: ScopeCheck = { scope, oauthStatus: null, tokenExpiresAt: null, tokenExpired: null, gatewayStatus: null, ok: false }
     try {
-      const r = await fetchImpl(`${base}/Api/oauth/token`, {
+      const r = await moncashFetch(`${base}/Api/oauth/token`, {
         method: 'POST',
         cache: 'no-store',
         headers: { Accept: 'application/json', 'Content-Type': 'application/x-www-form-urlencoded', Authorization: `Basic ${creds}` },
         body: new URLSearchParams({ scope, grant_type: 'client_credentials' }).toString(),
-      })
+      }, fetchImpl)
       check.oauthStatus = r.status
       const j = (await r.json().catch(() => ({}))) as { access_token?: string }
       if (r.ok && j.access_token) {
         const exp = tokenExpiryMs(j.access_token)
         check.tokenExpiresAt = exp !== null ? new Date(exp).toISOString() : null
         check.tokenExpired = exp !== null ? exp <= now() : null
-        const g = await fetchImpl(`${base}/Api/v1/RetrieveOrderPayment`, {
+        const g = await moncashFetch(`${base}/Api/v1/RetrieveOrderPayment`, {
           method: 'POST',
           cache: 'no-store',
           headers: { Accept: 'application/json', 'Content-Type': 'application/json', Authorization: `Bearer ${j.access_token}` },
           body: JSON.stringify({ orderId: `healthcheck-${now()}` }),
-        })
+        }, fetchImpl)
         check.gatewayStatus = g.status
         await g.text().catch(() => '')
         check.ok = check.tokenExpired !== true && g.status !== 401 && g.status !== 403
@@ -371,7 +437,8 @@ export async function checkMonCashHealth(fetchImpl: typeof fetch = fetch, now: (
     }
     result.scopes.push(check)
   }
-  result.healthy = result.scopes.every((s) => s.ok)
+  // When the relay is configured every MonCash call depends on it, so a broken relay is unhealthy.
+  result.healthy = result.scopes.every((s) => s.ok) && (result.relay === null || result.relay.ok)
   result.degraded = !result.healthy && result.scopes.some((s) => s.ok)
   return result
 }

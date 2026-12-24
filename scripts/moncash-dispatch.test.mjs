@@ -190,3 +190,114 @@ test('every MonCash fetch bypasses the Next.js data cache', async () => {
   assert.ok(seen.length >= 3)
   assert.ok(seen.every((c) => c === 'no-store'), JSON.stringify(seen))
 })
+
+// --- Relay (Digicel IP whitelisting) -----------------------------------------
+
+const RELAY_SECRET = 'relay-secret-0123456789abcdef'
+
+function withRelayEnv(env, fn) {
+  return async () => {
+    const saved = { base: process.env.MONCASH_API_BASE_URL, secret: process.env.MONCASH_RELAY_SECRET }
+    for (const [k, v] of Object.entries(env)) {
+      if (v === undefined) delete process.env[k]
+      else process.env[k] = v
+    }
+    try {
+      await fn()
+    } finally {
+      if (saved.base === undefined) delete process.env.MONCASH_API_BASE_URL
+      else process.env.MONCASH_API_BASE_URL = saved.base
+      if (saved.secret === undefined) delete process.env.MONCASH_RELAY_SECRET
+      else process.env.MONCASH_RELAY_SECRET = saved.secret
+    }
+  }
+}
+
+test(
+  'without relay env, MonCash URLs are untouched',
+  withRelayEnv({ MONCASH_API_BASE_URL: undefined, MONCASH_RELAY_SECRET: undefined }, async () => {
+    const { viaRelay } = await import('../lib/moncash-dispatch.ts')
+    const init = { method: 'POST', headers: { a: '1' } }
+    const [url, out] = viaRelay('https://moncashbutton.digicelgroup.com/Api/oauth/token', init)
+    assert.equal(url, 'https://moncashbutton.digicelgroup.com/Api/oauth/token')
+    assert.equal(out, init)
+  })
+)
+
+test(
+  'relay needs both env vars, a long secret and https',
+  async () => {
+    const { relayConfig } = await import('../lib/moncash-dispatch.ts')
+    await withRelayEnv({ MONCASH_API_BASE_URL: 'https://voice.edlight.org/moncash', MONCASH_RELAY_SECRET: undefined }, () => assert.equal(relayConfig(), null))()
+    await withRelayEnv({ MONCASH_API_BASE_URL: 'https://voice.edlight.org/moncash', MONCASH_RELAY_SECRET: 'short' }, () => assert.equal(relayConfig(), null))()
+    await withRelayEnv({ MONCASH_API_BASE_URL: 'http://voice.edlight.org/moncash', MONCASH_RELAY_SECRET: RELAY_SECRET }, () => assert.equal(relayConfig(), null))()
+    await withRelayEnv({ MONCASH_API_BASE_URL: 'https://voice.edlight.org/moncash/', MONCASH_RELAY_SECRET: RELAY_SECRET }, () =>
+      assert.deepEqual(relayConfig(), { base: 'https://voice.edlight.org/moncash', secret: RELAY_SECRET })
+    )()
+  }
+)
+
+test(
+  'with relay env, live and sandbox calls go through the relay with the secret header',
+  withRelayEnv({ MONCASH_API_BASE_URL: 'https://voice.edlight.org/moncash', MONCASH_RELAY_SECRET: RELAY_SECRET }, async () => {
+    const { viaRelay } = await import('../lib/moncash-dispatch.ts')
+    const [live, liveInit] = viaRelay('https://moncashbutton.digicelgroup.com/Api/v1/RetrieveTransactionPayment', {
+      method: 'POST',
+      headers: { Authorization: 'Bearer t' },
+      cache: 'no-store',
+    })
+    assert.equal(live, 'https://voice.edlight.org/moncash/live/Api/v1/RetrieveTransactionPayment')
+    assert.equal(liveInit.headers.get('x-moncash-relay-secret'), RELAY_SECRET)
+    assert.equal(liveInit.headers.get('authorization'), 'Bearer t')
+    assert.equal(liveInit.cache, 'no-store')
+    const [sb] = viaRelay('https://sandbox.moncashbutton.digicelgroup.com/Api/oauth/token')
+    assert.equal(sb, 'https://voice.edlight.org/moncash/sandbox/Api/oauth/token')
+    const [other] = viaRelay('https://tikem.co/api/x')
+    assert.equal(other, 'https://tikem.co/api/x')
+  })
+)
+
+test(
+  'resolveOrderId goes through the relay when configured',
+  withRelayEnv(
+    { MONCASH_API_BASE_URL: 'https://voice.edlight.org/moncash', MONCASH_RELAY_SECRET: RELAY_SECRET },
+    withMockedMonCash(
+      (url) => {
+        if (url.endsWith('/Api/oauth/token')) return new Response(JSON.stringify({ access_token: 'aaa.' + Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 60 })).toString('base64url') + '.sig' }), { status: 200 })
+        return new Response(JSON.stringify({ payment: { reference: 'caona-123' } }), { status: 200 })
+      },
+      async ({ calls }) => {
+        const orderId = await resolveOrderId('relay-tx-1')
+        assert.equal(orderId, 'caona-123')
+        assert.ok(calls.length >= 1)
+        assert.ok(calls.every((u) => u.startsWith('https://voice.edlight.org/moncash/live/Api/')), calls.join(' '))
+      }
+    )
+  )
+)
+
+test(
+  'health check includes the relay, and a relay that cannot reach Digicel is unhealthy',
+  withRelayEnv({ MONCASH_API_BASE_URL: 'https://voice.edlight.org/moncash', MONCASH_RELAY_SECRET: RELAY_SECRET }, async () => {
+    const { checkMonCashHealth } = await import('../lib/moncash-dispatch.ts')
+    process.env.MONCASH_CLIENT_ID = 'id'
+    process.env.MONCASH_SECRET_KEY = 'secret'
+    process.env.MONCASH_MODE = 'production'
+    const token = 'aaa.' + Buffer.from(JSON.stringify({ exp: Math.floor(Date.now() / 1000) + 60 })).toString('base64url') + '.sig'
+    const make = (relayUpstream) => async (url) => {
+      url = String(url)
+      if (url.startsWith('https://voice.edlight.org/moncash/health')) {
+        assert.ok(url.includes('env=live'))
+        return new Response(JSON.stringify({ status: 'ok', upstream: { env: 'live', status: relayUpstream } }), { status: 200 })
+      }
+      if (url.endsWith('/Api/oauth/token')) return new Response(JSON.stringify({ access_token: token }), { status: 200 })
+      return new Response('{}', { status: 404 })
+    }
+    const good = await checkMonCashHealth(make(401))
+    assert.deepEqual(good.relay, { status: 200, upstreamStatus: 401, ok: true })
+    assert.equal(good.healthy, true)
+    const blocked = await checkMonCashHealth(make(403))
+    assert.equal(blocked.relay.ok, false)
+    assert.equal(blocked.healthy, false)
+  })
+)
