@@ -74,11 +74,7 @@ function AndroidMark({ size = 14 }: { size?: number }) {
   )
 }
 
-// Only public listings appear. EdLight Code's App Store page 404s until Apple
-// approves the submission, and it used to sit here as "iOS — coming soon",
-// a placeholder on every page of the site. When the app is live, add
-// { platform: 'iOS', icon: AppleMark, href: 'https://apps.apple.com/app/id6796587680' }
-// to its platforms.
+// Only public listings appear: never link a store page before it is live.
 const mobileApps = [
   {
     name: 'EdLight Academy',
@@ -100,6 +96,11 @@ const mobileApps = [
     name: 'EdLight Code',
     taglineKey: 'appCodeTagline',
     platforms: [
+      {
+        platform: 'iOS',
+        icon: AppleMark,
+        href: 'https://apps.apple.com/app/id6796587680',
+      },
       {
         platform: 'Android',
         icon: AndroidMark,
